@@ -4,9 +4,22 @@ SafeXL lets an AI agent edit Excel workbooks and leave everything it doesn't tou
 
 It ships as a CLI (`safexl`), an MCP server (`safexl-mcp`) and a Claude Code plugin. A hosted version is on Apify: https://apify.com/herakles-dev/safexl-workbook
 
+## Update to 0.2.3 if you use 0.2.2 or older
+
+0.2.2 could give you wrong totals or write to the wrong sheet, and `safexl verify` still said "intact".
+
+1. **Wrong totals.** When `safexl edit` wrote a cell directly under or beside an Excel table, the table grew over that row or column even if it already held something, such as your total. Formulas that use the table then counted the total as data. In our example a sum went from 30 to 60. Rewriting a total under a table was enough to cause it. In 0.2.3 a table no longer grows over a row or column that already has content. A heading above an empty column doesn't count.
+2. **Wrong sheet.** With two sheets named `Plan` and `Plan ` (a space at the end), an edit on the command line meant for `Plan ` was written to `Plan`. 0.2.3 uses the name exactly as given. Only if no sheet has that name does it ignore spaces at the ends, and only when one sheet fits.
+
+To check older files, run `safexl verify BEFORE AFTER`. For wrong totals, look for "reference: table" lines you did not expect. For the wrong sheet, check that the sheets listed with changed cells are the ones you meant to edit.
+
+**Still not handled:** a new total typed into the empty row right under a table becomes part of the table and can double your sums. For plain totals such as `=SUM(B2:B3)`, `edit` now points this out. To avoid it, write the total in a separate edit with `--no-extend-tables`.
+
+0.2.3 also finds sheets with `&`, `<`, `>` or `"` in their name when you write the name as Excel shows it. **If a script of yours writes `R&amp;D`, change it to `R&D`.** `safexl salvage` keeps two kinds of formula change that it used to drop. We checked results in LibreOffice, not in Excel.
+
 ## If you used 0.2.0 or 0.2.1, check your files
 
-Both versions had bugs in `safexl edit` that lose data. The edit said it worked, and `safexl verify` said "intact". Please update to 0.2.2. There are three cases:
+Both versions had bugs in `safexl edit` that lose data. The edit said it worked, and `safexl verify` said "intact". 0.2.2 fixed them. There are three cases:
 
 1. You wrote to a cell that was empty but had formatting (a fill, a border, a number format). The next filled cell after it could be deleted.
 2. You added data next to a table. SafeXL widens the table and names the new column if its heading is empty. It also took a heading for empty when it held a formula with no saved result, and wrote a name like "Column1" over it.

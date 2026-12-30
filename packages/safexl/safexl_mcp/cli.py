@@ -38,8 +38,10 @@ import argparse
 import json
 import os
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from .diff import WorkbookDiff, diff_workbooks
 from .engine import SafeXLError, edit
@@ -47,7 +49,7 @@ from .guard import check as guard_check, check_and_restore, snapshot as guard_sn
 from .inspect import WorkbookInspection, inspect_workbook
 from .salvage import salvage
 from .refs import TornReference
-from .structural import add_sheet, insert_cells, insert_rows, plan_table_extensions, rename_sheet, resize_table
+from .structural import add_sheet, insert_cells, insert_rows, plan_table_extensions, rename_sheet, resize_table, total_notes
 from .verify import verify
 from .view import render_text, view
 
@@ -79,10 +81,32 @@ def _split_sheet_cell_expr(arg: str, flag: str, default_sheet: str | None = None
     if "=" not in rest:
         raise SystemExit(f"{flag}: expected 'Sheet!Cell=value', got: {arg!r} (missing '=')")
     cell, payload = rest.split("=", 1)
-    sheet, cell = sheet.strip(), cell.strip()
+    cell = cell.strip()  # the sheet name stays as given: it may begin or end with a space
     if not sheet or not cell:
         raise SystemExit(f"{flag}: expected 'Sheet!Cell=value', got: {arg!r}")
     return sheet, cell, payload
+
+
+def _match_sheets(src: str, changes: list[dict]) -> None:
+    """Put the workbook's own sheet name in each change: the name as given, or else the only sheet that differs
+    from it just by spaces at the ends."""
+    try:
+        with zipfile.ZipFile(src) as zf:
+            root = ET.fromstring(zf.read("xl/workbook.xml"))
+    except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError):
+        return  # edit() reports the unreadable file
+    names = [el.get("name", "") for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "sheet"]
+    for ch in changes:
+        if ch["sheet"] in names:
+            continue
+        near = [n for n in names if n.strip() == ch["sheet"].strip()]
+        if len(near) > 1:
+            raise SafeXLError(
+                f"sheet {ch['sheet']!r} not found in workbook; it could be {' or '.join(map(repr, near))}, "
+                "so give the exact name"
+            )
+        if near:
+            ch["sheet"] = near[0]
 
 
 def _parse_set(arg: str, default_sheet: str | None = None) -> dict:
@@ -495,6 +519,7 @@ def _main(argv: list[str] | None) -> int:
             print("safexl edit: at least one --set, --text or --formula is required", file=sys.stderr)
             return 2
         try:
+            _match_sheets(args.src, changes)
             plans = plan_table_extensions(args.src, changes) if args.extend_tables else []
             edit(args.src, args.dst, changes, extend_tables=args.extend_tables)
         except SafeXLError as exc:
@@ -502,6 +527,8 @@ def _main(argv: list[str] | None) -> int:
             return 1
         print(f"safexl edit: wrote {args.dst} ({len(changes)} change(s))")
         _print_table_extensions(plans)
+        for note in total_notes(plans, "--no-extend-tables"):
+            print(f"note: {note}")
         return 0
 
     if args.command == "insert-rows":

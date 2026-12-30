@@ -208,6 +208,7 @@ def _refuse_prefixed_worksheet(sheet_xml: str, where: str = "") -> None:
 _ATTRS = r"""[^<>"']*(?:"[^"<]*"[^<>"']*|'[^'<]*'[^<>"']*)*"""
 _ATTR_RE = re.compile(r"""([^\s=/"'<>]+)\s*=\s*("[^"]*"|'[^']*')""")
 _OPEN_RE = {n: re.compile(rf"<{n}(?=[\s/>])({_ATTRS})>") for n in ("sheetData", "row", "c", "f")}
+_SHEET_TAG_RE = re.compile(rf"<sheet(?=[\s/>])({_ATTRS})>")
 _CLOSE_RE = {n: re.compile(rf"</{n}\s*>") for n in _OPEN_RE}
 
 
@@ -491,13 +492,18 @@ def _rel_prefix_alt(xml: str) -> str:
     return "|".join(re.escape(p) for p in dict.fromkeys(prefixes or ["r"]))
 
 
+def _sheet_tags(wb_xml: str) -> Iterator[tuple["re.Match[str]", dict[str, str]]]:
+    """(match, attributes) of every <sheet> in the workbook part; the attribute values are unescaped."""
+    for m in _SHEET_TAG_RE.finditer(wb_xml):
+        yield m, _attributes(m.group(1))
+
+
 def _resolve_sheet_zip_path(zf: zipfile.ZipFile, sheet_name: str) -> str:
     wb_xml = _dec(zf.read("xl/workbook.xml"))
     rels_xml = _dec(zf.read("xl/_rels/workbook.xml.rels"))
-    m = re.search(rf'<sheet\b[^>]*\bname="{re.escape(sheet_name)}"[^>]*/>', wb_xml)
-    if not m:
+    tag = next((m.group(0) for m, attrs in _sheet_tags(wb_xml) if attrs.get("name") == sheet_name), None)
+    if tag is None:
         raise SafeXLError(f"sheet {sheet_name!r} not found in workbook")
-    tag = m.group(0)
     rid_m = re.search(rf'\b(?:{_rel_prefix_alt(wb_xml)}):id="([^"]+)"', tag)
     if not rid_m:
         raise SafeXLError(f"sheet {sheet_name!r}: no r:id attribute in xl/workbook.xml")
@@ -1242,7 +1248,7 @@ def edit(
     extend_tables : opt-in. When True, a written cell directly adjacent to an
         Excel table (the next column within its row span, or the next row
         within its column span) grows that table to include it, in the same
-        write, the way Excel does when you type next to a table. A new column
+        write, if that column or row had no content before, the way Excel does when you type next to a table. A new column
         is named from its header cell; an empty header cell gets Excel's
         ``Column{n}`` name, written into the cell too. When that cell holds or gets
         anything but plain text the table is left alone. ``structural.plan_table_extensions``

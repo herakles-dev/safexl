@@ -368,3 +368,26 @@ def test_two_column_scoped_blocks_applied(tmp_path):
     assert [ws.cell(row=r, column=1).value for r in range(1, 8)] == ["a1", "a2", "NA", "a3", "a4", "a5", "a6"]
     assert [ws.cell(row=r, column=3).value for r in range(1, 8)] == ["c1", "c2", "c3", "NC", "c4", "c5", "c6"]
     assert [ws.cell(row=r, column=5).value for r in range(1, 7)] == [f"e{i}" for i in range(1, 7)]
+
+
+def test_a_change_inside_quoted_text_is_an_edit(tmp_path):
+    from _pkg import make_package, sheet_xml
+
+    def book(name, formula):
+        return make_package(tmp_path / name, [("S", sheet_xml(f'<row r="1"><c r="A1"><f>{formula}</f></c></row>'))])
+
+    for i, (old, new) in enumerate([('"Grand total"', '"Grandtotal"'), ("\"it's\"", '"its"'), ('T[5" x]&amp;"a b"', 'T[5" x]&amp;"ab"')]):
+        r = salvage(book("a.xlsx", old), book("b.xlsx", new), tmp_path / f"o{i}.xlsx", force=True)
+        assert [(a["sheet"], a["ref"]) for a in r["applied"]] == [("S", "A1")], old
+    r = salvage(book("a.xlsx", "SUM(A2, 'S'!A3)"), book("b.xlsx", "SUM(A2,S!A3)"), tmp_path / "same.xlsx", force=True)
+    assert r["applied"] == []
+
+
+@pytest.mark.parametrize("old, new", [
+    ("SUM(A1, Plan!A2)", "SUM(A1, 'Plan '!A2)"), ("A1 & 'Q\"1'!A2 & \"Grand total\"", "A1 & 'Q\"1'!A2 & \"Grandtotal\""),
+])  # fmt: skip
+def test_a_space_before_a_quoted_sheet_name_hides_nothing(old, new):
+    from safexl_mcp.salvage import _norm_formula
+
+    assert _norm_formula(old) != _norm_formula(new)
+    assert _norm_formula(old) == _norm_formula(old.replace(", ", ",").replace(" & ", "&")) == _norm_formula(old.replace("A1", " A1 "))

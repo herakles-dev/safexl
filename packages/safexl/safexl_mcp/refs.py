@@ -203,6 +203,11 @@ def map_refs(formula: str, on_ref: Callable[["re.Match[str]"], str]) -> str:
                 out.append(on_ref(m))
                 i = m.end()
                 continue
+            m = _PREFIX_ONLY.match(formula, i) if formula[i] == "'" else None
+            if m:  # 'Q"1'!Rate: the quote mark belongs to the sheet name, it does not start a text
+                out.append(m.group(0))
+                i = m.end()
+                continue
         out.append(formula[i])
         i += 1
     return "".join(out)

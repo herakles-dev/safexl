@@ -90,7 +90,10 @@ from xml.etree import ElementTree as ET
 from .engine import (
     Change,
     SafeXLError,
+    _ATTR_RE,
+    _ATTRS,
     _DIMENSION_RE,
+    _El,
     _dec,
     _elements,
     _enc,
@@ -106,8 +109,10 @@ from .engine import (
     _num_to_col,
     _rel_prefix_alt,
     _force_full_calc_on_load,
+    _normalize_formula,
     _normalize_self_closing,
     _resolve_sheet_zip_path,
+    _sheet_tags,
     _split_ref,
     _strip_calc_chain_override,
     _strip_calc_chain_relationship,
@@ -116,7 +121,9 @@ from .refs import (
     MAX_COL,
     MAX_ROW,
     TornReference,
+    _PREFIX,
     escape_attr,
+    prefix_sheet_name,
     quote_sheet_name_if_needed,
     rename_sheet_in_formula,
     shift_cells_in_formula,
@@ -297,15 +304,14 @@ def _all_worksheet_paths(zf: zipfile.ZipFile) -> dict[str, str]:
         rid_to_target[id_m.group(1)] = target
 
     out: dict[str, str] = {}
-    for sheet_m in re.finditer(r"<sheet\b[^>]*/>", wb_xml):
+    for sheet_m, attrs in _sheet_tags(wb_xml):
         tag = sheet_m.group(0)
-        name_m = re.search(r'\bname="([^"]*)"', tag)
         rid_m = re.search(rf'\b(?:{_rel_prefix_alt(wb_xml)}):id="([^"]+)"', tag)
-        if not name_m or not rid_m:
+        if "name" not in attrs or not rid_m:
             continue
         target = rid_to_target.get(rid_m.group(1))
         if target:
-            out[target] = xml_unescape(name_m.group(1))
+            out[target] = attrs["name"]
     return out
 
 
@@ -360,7 +366,7 @@ _FORMULA_ELEM_RE = re.compile(
     r"(?P<attrs>\s[^>]*)?>(?P<body>[^<]*)</(?P=tag)>"
 )
 _DEFINED_NAME_RE = re.compile(r"(<definedName\b[^>]*>)([^<]*)(</definedName>)")
-_HYPERLINK_TAG_RE = re.compile(r"<hyperlink\b[^>]*>")
+_HYPERLINK_TAG_RE = re.compile(rf"<hyperlink(?=[\s/>]){_ATTRS}>")
 _LOCATION_ATTR_RE = re.compile(r'(\blocation=")([^"]*)(")')
 _TEXTLINK_ATTR_RE = re.compile(r'(\btextlink=")([^"]*)(")')
 
@@ -632,7 +638,7 @@ def _shift_vml(xml: str, row: int, count: int) -> str:
 
 _TABLE_REF_RE = re.compile(r'(<(?:table|autoFilter|sortState|sortCondition)\b[^>]*?\sref=")([^"]*)(")')
 _PIVOT_LOCATION_RE = re.compile(r'(<location\b[^>]*?\sref=")([^"]*)(")')
-_WORKSHEET_SOURCE_RE = re.compile(r"<worksheetSource\b[^>]*>")
+_WORKSHEET_SOURCE_RE = re.compile(rf"<worksheetSource(?=[\s/>]){_ATTRS}>")
 
 
 def _shift_pivot_cache_source(xml: str, target: str, row: int, count: int) -> str:
@@ -773,21 +779,11 @@ def _quote_sheet_name_if_needed(name: str) -> str:
 
 
 def _rename_sheet_in_workbook_xml(wb_xml: str, old_name: str, new_name: str) -> str:
-    done = False
-
-    def repl(m: "re.Match[str]") -> str:
-        nonlocal done
-        name_m = re.search(r'\bname="([^"]*)"', m.group(0))
-        if done or not name_m or xml_unescape(name_m.group(1)) != old_name:
-            return m.group(0)
-        done = True
-        tag = m.group(0)
-        return tag[: name_m.start(1)] + escape_attr(new_name) + tag[name_m.end(1) :]
-
-    new_text = re.sub(r"<sheet\b[^>]*/>", repl, wb_xml)
-    if not done:
-        raise SafeXLError(f"sheet {old_name!r} not found in xl/workbook.xml name attribute")
-    return new_text
+    for m, attrs in _sheet_tags(wb_xml):
+        if attrs.get("name") == old_name:
+            at = next(a for a in _ATTR_RE.finditer(wb_xml, m.start(1), m.end(1)) if a.group(1) == "name")
+            return wb_xml[: at.start(2)] + f'"{escape_attr(new_name)}"' + wb_xml[at.end(2) :]
+    raise SafeXLError(f"sheet {old_name!r} not found in xl/workbook.xml name attribute")
 
 
 def _rename_sheet_in_pivot_cache(xml: str, old_name: str, new_name: str) -> str:
@@ -875,7 +871,6 @@ def rename_sheet(src: str | Path, dst: str | Path, old_name: str, new_name: str)
 # ---------------------------------------------------------------------------
 
 _SHEET_FILE_RE = re.compile(r"^xl/worksheets/sheet(\d+)\.xml$")
-_SHEET_ID_RE = re.compile(r'<sheet\b[^>]*\bsheetId="(\d+)"')
 _REL_ID_RE = re.compile(r'\bId="rId(\d+)"')
 
 _MINIMAL_SHEET_XML = (
@@ -895,7 +890,7 @@ def _next_sheet_zip_path(names: list[str]) -> str:
 
 
 def _next_sheet_id(wb_xml: str) -> int:
-    ids = [int(x) for x in _SHEET_ID_RE.findall(wb_xml)]
+    ids = [int(attrs["sheetId"]) for _, attrs in _sheet_tags(wb_xml) if attrs.get("sheetId", "").isdigit()]
     return (max(ids) + 1) if ids else 1
 
 
@@ -1414,17 +1409,140 @@ def _parsed(xml: "str | bytes", part: str) -> ET.Element:
         raise SafeXLError(f"{part} is not parseable ({exc})") from exc
 
 
-def _row_elements(zf: zipfile.ZipFile, sheet_path: str, row: int) -> dict[int, ET.Element]:
-    """{column number: parsed <c>} of one row of the sheet."""
-    xml = _dec(zf.read(sheet_path))
-    root = re.search(r"<worksheet\b[^>]*>", xml)
-    grid = next(_elements(xml, "sheetData", 0, len(xml)), None)
-    for n, el in _numbered_rows(xml, grid.body, grid.body_end) if root and grid else ():
-        if n == row:
-            parsed = _parsed(restore_spans(root.group(0) + xml[el.start : el.end] + "</worksheet>"), sheet_path)[0]
-            cells = [c for c in parsed if _local(c.tag) == "c"]
-            return {col: c for (col, _), c in zip(_numbered_cells(xml, el), cells)}
-    return {}
+class _OldCells:
+    """The cells of one sheet as they were before the edit. Only the cells asked for are parsed."""
+
+    def __init__(self, zf: zipfile.ZipFile, sheet_path: str, strings: Callable[[], list[str]]) -> None:
+        self.xml, self._path, self._strings = _dec(zf.read(sheet_path)), sheet_path, strings
+        root = re.search(r"<worksheet\b[^>]*>", self.xml)
+        self._root = root.group(0) if root else "<worksheet>"
+
+    @functools.cached_property
+    def _rows(self) -> dict[int, _El]:
+        grid = next(_elements(self.xml, "sheetData", 0, len(self.xml)), None)
+        return dict(_numbered_rows(self.xml, grid.body, grid.body_end)) if grid else {}
+
+    @functools.cached_property
+    def _usual(self) -> bool:
+        """Every cell starts ``<c r="B2"``, as nearly all writers do, so that a plain text search finds it."""
+        return not _UNUSUAL_CELL_RE.search(self.xml)
+
+    def _find(self, col: int, row: int) -> _El | None:
+        el = self._rows.get(row)
+        if el is None:
+            return None
+        if self._usual:
+            at = self.xml.find(f'<c r="{_num_to_col(col)}{row}"', el.body, el.body_end)
+            return next(_elements(self.xml, "c", at, el.body_end)) if at >= 0 else None
+        return next((c for n, c in _numbered_cells(self.xml, el) if n == col), None)
+
+    def cell(self, col: int, row: int) -> ET.Element | None:
+        el = self._find(col, row)
+        if el is None or el.self_closing:
+            return None
+        return _parsed(restore_spans(self._root + self.xml[el.start : el.end] + "</worksheet>"), self._path)[0]
+
+    def filled(self, col: int, row: int) -> bool:
+        """Whether the cell held a value or formula. Only formatting, or an empty text, does not count."""
+        cell = self.cell(col, row)
+        parts = {} if cell is None else {_local(el.tag): el for el in cell}
+        if "f" in parts:
+            return True
+        if "is" in parts:
+            return bool(_joined_text(parts["is"]))
+        text = (parts["v"].text or "") if "v" in parts else ""
+        if text.strip().isdigit() and cell.get("t") == "s":  # type: ignore[union-attr]
+            return int(text) >= len(self._strings()) or bool(self._strings()[int(text)])
+        return bool(text)
+
+    def first_filled(self, area: Bounds) -> tuple[int, int] | None:
+        c1, r1, c2, r2 = area
+        return next(((c, r) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1) if self.filled(c, r)), None)
+
+
+_UNUSUAL_CELL_RE = re.compile(r'<c(?=[\s/>])(?! r="[A-Z]+[0-9]+")')
+_TOTAL_RE = re.compile(r"(?:(?:SUM|AVERAGE|COUNTA?|MIN|MAX)\(|SUBTOTAL\(\s*\d+\s*,)\s*(?P<arg>[^()]+?|\w[\w.]*\[.+\])\s*\)", re.IGNORECASE)
+_ONE_COLUMN_RE = re.compile(
+    rf"(?P<sheet>{_PREFIX})?\$?(?P<c1>[A-Z]{{1,3}})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Z]{{1,3}})\$?(?P<r2>\d+)", re.IGNORECASE
+)
+
+
+def _new_totals(info: dict, nb: Bounds, new_xml: str, writes: dict[str, Change]) -> list[dict]:
+    """The written formulas that are now in a row the table just took in and that total their own column:
+    one SUM, AVERAGE, COUNT ... of two or more data rows directly above, or of the column by its name. They are
+    only reported (``total_notes``); no formula decides whether a table grows."""
+    names = [_tag_attr(c, "name") or "" for c in _TABLE_COLUMN_RE.findall(new_xml)]
+    c1, r1, c2, _ = nb
+    out = []
+    for ref, change in sorted(writes.items(), key=lambda w: (_split_ref(w[0])[1], _col_to_num(_split_ref(w[0])[0]))):
+        letters, row = _split_ref(ref)
+        col = _col_to_num(letters)
+        m = _TOTAL_RE.fullmatch(_normalize_formula(change["formula"])) if "formula" in change else None
+        if not m or not info["bounds"][3] < row <= nb[3] or not c1 <= col <= c2 or col - c1 >= len(names):
+            continue
+        arg, name = m.group("arg"), names[col - c1]
+        area = _ONE_COLUMN_RE.fullmatch(arg)
+        if area:
+            sheet = prefix_sheet_name(area.group("sheet")) if area.group("sheet") else info["sheet"]
+            first, last = sorted((int(area.group("r1")), int(area.group("r2"))))
+            total = (
+                sheet.lower() == info["sheet"].lower()
+                and {area.group("c1").upper(), area.group("c2").upper()} == {letters}
+                and r1 + info["header_rows"] <= first < last == row - 1
+            )
+        else:
+            in_formula = re.sub(r"(['#@\[\]])", r"'\1", name)
+            total = arg.lower() in {f"{t}[{in_formula}]".lower() for t in (info["name"], info["display"])}
+        if total:
+            out.append({"cell": ref, "column": name})
+    return out
+
+
+def total_notes(plans: list[dict], option: str) -> list[str]:
+    """One line for each new total that is now a row of a table; ``option`` is what the caller can use to avoid it."""
+    return [
+        f"{t['cell']} is now a row of table {p['table']}, so formulas that add up {p['table']}[{t['column']}] now include it; "
+        f"to keep a total outside the table, start again from the original file and write the total in a separate edit with {option}"
+        for p in plans
+        for t in p.get("new_totals", ())
+    ]
+
+
+def _grown_bounds(info: dict, written: list[tuple[int, int]], old_cells: Callable[[], _OldCells]) -> tuple[Bounds, list[str]]:
+    """(the range the table grows to, why it stops where it does). It takes in the column to its right or the row
+    below when a cell is written there and nothing in it had content before the edit. A heading that is already
+    there does not count: it names the new column, but rewriting it alone adds no column."""
+    c1, r1, c2, r2 = info["bounds"]
+    first_row = r1 + (1 if info["header_rows"] else 0)
+    rows_in: dict[int, set[int]] = {}
+    cols_in: dict[int, set[int]] = {}
+    for col, row in written:
+        rows_in.setdefault(col, set()).add(row)
+        cols_in.setdefault(row, set()).add(col)
+    blocked: dict[int, tuple[int, int]] = {}  # column -> its first filled cell; it stays filled as rows are added
+    checked = first_row  # the column to the right is known to be empty above this row
+    while True:
+        col, row = c2 + 1, r2 + 1
+        in_column = blocked.get(col)
+        rows = [r for r in rows_in.get(col, ()) if r1 <= r <= r2] if in_column is None else []
+        if rows:
+            in_column = old_cells().first_filled((col, checked, col, r2))
+            if in_column:
+                blocked[col] = in_column
+            elif all(old_cells().filled(col, r) for r in rows):
+                in_column, checked = (col, r1), row  # only the heading so far: a new row may change that
+            else:
+                c2, checked = col, first_row
+                continue
+        in_row = None
+        if not info["totals_rows"] and any(c1 <= c <= c2 for c in cols_in.get(row, ())):
+            in_row = old_cells().first_filled((c1, row, c2, row))
+            if in_row is None:
+                r2 = row
+                continue
+        stops = [(in_column, f"column {_num_to_col(col)}"), (in_row, f"row {row}")]
+        why = [f"cell {_num_to_col(at[0])}{at[1]} already had content, so {what} was not added to the table" for at, what in stops if at]
+        return (c1, r1, c2, r2), why
 
 
 def _header_cell(
@@ -1479,7 +1597,8 @@ def _plan_all_table_extensions(
 ) -> list[dict]:
     """For ``edit(extend_tables=True)``: one entry per table a written cell sits
     directly next to (right column within its rows, or the row below within its
-    columns; no row growth when a totals row is present). Each entry has
+    columns; no row growth when a totals row is present), as long as the new
+    row or column was empty before the edit. Each entry has
     ``part``/``xml`` (the new table part), ``grouped_sheet`` (the key in
     ``grouped``), and the public fields of ``plan_table_extensions``. A new
     column with an empty header cell is auto-named like Excel does."""
@@ -1494,30 +1613,29 @@ def _plan_all_table_extensions(
             table = _parsed(zs.read("xl/sharedStrings.xml"), "xl/sharedStrings.xml")
             return [_joined_text(si) for si in table if _local(si.tag) == "si"]
 
-        written: dict[str, list[tuple[int, int]]] = {}
-        key_of: dict[str, str] = {}
-        for sname, cells in grouped.items():
-            # Clearing a cell next to a table does not make the table grow.
-            written[sheet_targets[sname]] = [
-                (_col_to_num(_split_ref(r)[0]), _split_ref(r)[1]) for r, ch in cells.items() if ch.get("value") != ""
-            ]
-            key_of[sheet_targets[sname]] = sname
+        @functools.cache
+        def old_cells(sheet_path: str) -> _OldCells:
+            return _OldCells(zs, sheet_path, strings)
 
+        key_of = {sheet_targets[sname]: sname for sname in grouped}
         for info in tables:
-            cells = written.get(info["sheet_path"])
-            if not cells:
+            if info["sheet_path"] not in key_of:
                 continue
-            c1, r1, c2, r2 = info["bounds"]
-            grew = True
-            while grew:
-                grew = False
-                for col, row in cells:
-                    if col == c2 + 1 and r1 <= row <= r2:
-                        c2, grew = c2 + 1, True
-                    elif row == r2 + 1 and not info["totals_rows"] and c1 <= col <= c2:
-                        r2, grew = r2 + 1, True
-            nb = (c1, r1, c2, r2)
+            writes = grouped[key_of[info["sheet_path"]]]
+            # Clearing a cell next to a table does not make the table grow.
+            cells = [(_col_to_num(_split_ref(r)[0]), _split_ref(r)[1]) for r, ch in writes.items() if ch.get("value") != ""]
+            nb, stopped = _grown_bounds(info, cells, functools.partial(old_cells, info["sheet_path"]))
+            not_added = {
+                "table": info["name"],
+                "sheet": info["sheet"],
+                "old_ref": _fmt_range(nb),
+                "new_ref": None,
+                "new_columns": [],
+                "skipped_reason": "; ".join(stopped),
+            }
             if nb == info["bounds"]:
+                if stopped:
+                    out.append(not_added)
                 continue
             if info["query"]:
                 out.append(
@@ -1536,11 +1654,9 @@ def _plan_all_table_extensions(
                 continue
             headers: dict[int, tuple[str | None, str | None]] = {}
             if info["header_rows"] and nb[2] > info["bounds"][2]:
-                writes = grouped[key_of[info["sheet_path"]]]
-                row_cells = _row_elements(zs, info["sheet_path"], r1)
                 for col in range(info["bounds"][2] + 1, nb[2] + 1):
-                    ref = f"{_num_to_col(col)}{r1}"
-                    headers[col] = _header_cell(ref, writes.get(ref), row_cells.get(col), strings)
+                    ref = f"{_num_to_col(col)}{nb[1]}"
+                    headers[col] = _header_cell(ref, writes.get(ref), old_cells(info["sheet_path"]).cell(col, nb[1]), strings)
             problem = next((why for _, why in headers.values() if why), None)
             if problem:
                 out.append(
@@ -1554,7 +1670,7 @@ def _plan_all_table_extensions(
                     }
                 )
                 continue
-            _check_added_area(info, nb, tables, _merges_of(_dec(zs.read(info["sheet_path"]))))
+            _check_added_area(info, nb, tables, _merges_of(old_cells(info["sheet_path"]).xml))
             new_columns: list[dict] = []
             xml = _build_resized_table(
                 info,
@@ -1564,6 +1680,7 @@ def _plan_all_table_extensions(
                 auto_header=True,
                 new_columns=new_columns,
             )
+            totals = _new_totals(info, nb, xml, writes)
             out.append(
                 {
                     "table": info["name"],
@@ -1571,11 +1688,14 @@ def _plan_all_table_extensions(
                     "old_ref": _fmt_range(info["bounds"]),
                     "new_ref": _fmt_range(nb),
                     "new_columns": new_columns,
+                    **({"new_totals": totals} if totals else {}),
                     "part": info["part"],
                     "xml": xml,
                     "grouped_sheet": key_of[info["sheet_path"]],
                 }
             )
+            if stopped:
+                out.append(not_added)
     return out
 
 
@@ -1584,11 +1704,13 @@ def plan_table_extensions(src: str | Path, changes: Sequence[Change]) -> list[di
 
     Read-only: nothing is written. Returns one dict per table that would grow:
     ``{"table", "sheet", "old_ref", "new_ref", "new_columns": [{"header_cell",
-    "name", "auto_named"}]}``. A table that is left alone (it is backed by a query table, or the cell that
+    "name", "auto_named"}]}``. A table that is left alone (it is backed by a query table, the row or column
+    it would take in already had content, or the cell that
     would become a header holds or gets something that is not plain text) has ``new_ref`` None and a
-    ``skipped_reason``. ``auto_named`` is True when the header cell was
+    ``skipped_reason``; one that grows and then stops at old content has both entries. ``auto_named`` is True when the header cell was
     empty and the column gets Excel's ``Column{n}`` name (``header_cell`` is None
-    for a table with no header row). Raises ``SafeXLError`` for the same
+    for a table with no header row). ``new_totals`` is there only when a written formula that totals its column is now
+    a row of the table (see ``total_notes``). Raises ``SafeXLError`` for the same
     refusals ``edit`` would hit.
     """
     src = Path(src)
@@ -1599,7 +1721,7 @@ def plan_table_extensions(src: str | Path, changes: Sequence[Change]) -> list[di
         targets = {name: _resolve_sheet_zip_path(zs, name) for name in grouped}
     plans = _plan_all_table_extensions(src, grouped, targets)
     return [
-        {k: p[k] for k in ("table", "sheet", "old_ref", "new_ref", "new_columns", "skipped_reason") if k in p}
+        {k: p[k] for k in ("table", "sheet", "old_ref", "new_ref", "new_columns", "new_totals", "skipped_reason") if k in p}
         for p in plans
     ]
 

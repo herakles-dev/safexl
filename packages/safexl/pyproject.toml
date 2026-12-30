@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "safexl-mcp"
-version = "0.2.2"
+version = "0.2.3"
 description = "Edit existing Excel workbooks in headless environments by changing only the XML an edit needs, and verify what changed."
 readme = "README.md"
 requires-python = ">=3.10"

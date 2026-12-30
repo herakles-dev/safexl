@@ -149,7 +149,7 @@ Result codes of 10 and up never overlap the error codes. Exit code 1 is an error
 
 | Command | What it does | Exit codes |
 |---|---|---|
-| `edit` | Write values/formulas. Grows an Excel table when a written cell sits next to it; `--no-extend-tables` turns that off. | 0 ok, 1 error, 2 usage |
+| `edit` | Write values/formulas. Grows an Excel table when a written cell sits next to it, unless the new row or column already had content; `--no-extend-tables` turns growth off. | 0 ok, 1 error, 2 usage |
 | `insert-rows`, `rename-sheet`, `add-sheet` | Structural edits; every reference follows. | 0 ok, 1 error, 2 usage |
 | `insert-cells` | Insert blank cells in a column span only; those columns shift down. Use it instead of `insert-rows` when the sheet has other lists or tables side by side that must not move. A reference that would be torn is refused with the reason (exit 1). | 0 ok, 1 error, 2 usage |
 | `resize-table` | Set the range of an Excel table. | 0 ok, 1 error, 2 usage |
@@ -159,7 +159,7 @@ Result codes of 10 and up never overlap the error codes. Exit code 1 is an error
 | `salvage ORIGINAL DAMAGED -o OUT` | Re-apply the edits found in a damaged copy onto the original. | 0 salvaged or nothing to do, 10 partial, 11 unsupported |
 | `guard snapshot` / `guard check` | Snapshot workbooks, then detect and undo damage by another writer. | `check`: 0 nothing wrong, 10 a file was flagged |
 
-**Changed in this release:** `edit` now extends an Excel table when you write a cell directly beside it, the way Excel does when you type next to a table. `--no-extend-tables` turns that off and writes the cells only. For each table it extends, `edit` prints a line such as `table Sales extended A1:C20 -> A1:D20 (new column "Margin")`. A column with an empty header cell gets a name, and the line says so. The other commands keep their arguments, output and exit codes.
+**Table growth:** `edit` extends an Excel table when you write a cell directly beside it, the way Excel does when you type next to a table. `--no-extend-tables` turns that off and writes the cells only. For each table it extends, `edit` prints a line such as `table Sales extended A1:C20 -> A1:D20 (new column "Margin")`. A column with an empty header cell gets a name, and the line says so. Since 0.2.3 a table does not grow over a row or column that already has content (a heading above an empty column does not count), and `edit` prints a line that says why. Also since 0.2.3, every command takes sheet names with `&`, `<`, `>` or `"` as Excel shows them; `R&amp;D` no longer works for a sheet called `R&D`.
 
 ```bash
 # add two blank rows to the list in B:C only; a list in column E stays where it is

@@ -24,7 +24,7 @@ from .inspect import FeatureInventory, SheetInspection, VbaInfo, WorkbookInspect
 from .structural import add_sheet, insert_rows, rename_sheet
 from .validate import FileReport, Finding, validate_bytes_ok, validate_workbook
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 __all__ = [
     "edit",

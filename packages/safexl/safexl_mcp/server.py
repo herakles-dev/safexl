@@ -70,7 +70,7 @@ from .engine import SafeXLError, edit
 from .inspect import inspect_workbook
 from .salvage import salvage
 from .refs import TornReference
-from .structural import add_sheet, insert_cells, insert_rows, plan_table_extensions, rename_sheet, resize_table
+from .structural import add_sheet, insert_cells, insert_rows, plan_table_extensions, rename_sheet, resize_table, total_notes
 from .verify import verify
 from .view import ViewError, view
 
@@ -372,6 +372,13 @@ def _parts_summary(before: dict[str, str], after: dict[str, str]) -> dict[str, A
     }
 
 
+def _table_result(plans: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "tables_extended": [{k: v for k, v in p.items() if k != "new_totals"} for p in plans],
+        "table_notes": total_notes(plans, "extend_tables=false"),
+    }
+
+
 def _edit_result(changes: list[dict[str, Any]], parts: dict[str, Any]) -> dict[str, Any]:
     cells = {(c["sheet"], c["cell"]) for c in changes}
     formulas = sum(1 for c in changes if "formula" in c)
@@ -540,7 +547,8 @@ ExtendTablesArg = Annotated[
         description=(
             "Grow an Excel table when a written cell sits directly next to it (a new column to its right or a new "
             "row below), so the new cells join the table. Default true; the result's tables_extended lists each "
-            "table that grew. Pass false to write the cells without touching any table."
+            "table that grew, and table_notes points out a new total that became a row of one. "
+            "Pass false to write the cells without touching any table."
         )
     ),
 ]
@@ -596,7 +604,7 @@ def stdio_edit(
         except SafeXLError as exc:
             raise _edit_error(exc, src) from exc
         result = _edit_result(engine_changes, _parts_summary(before, _part_hashes(dst)))
-        return {"source_path": str(src), "output_path": str(dst), "tables_extended": extended, **result}
+        return {"source_path": str(src), "output_path": str(dst), **_table_result(extended), **result}
 
     return _run(job)
 
@@ -1036,7 +1044,7 @@ def http_edit(
             "file_base64": base64.b64encode(out).decode("ascii"),
             "file_extension": src.suffix,
             "size_bytes": len(out),
-            "tables_extended": extended,
+            **_table_result(extended),
             **_edit_result(engine_changes, parts),
         }
 

@@ -107,11 +107,15 @@ def _split(ref: str) -> tuple[int, int]:
     return col, int(m.group(2))
 
 
+_NORM_RE = re.compile(r"""("(?:[^"]|"")*")|'((?:[^']|'')+)'!|\[(?:'.|[^\[\]'])*\]|\s+|'""")
+
+
 def _norm_formula(f: str) -> str:
     f = f.strip()
     if f.startswith("="):
         f = f[1:]
-    return re.sub(r"\s+", "", f.replace("'", ""))
+    # Text and quoted sheet names keep their spaces: "a b" is not "ab", 'Dash '!A1 is not Dash!A1.
+    return _NORM_RE.sub(lambda m: m.group(1) or (m.group(2) + "!" if m.group(2) else re.sub(r"[\s']+", "", m.group(0))), f)
 
 
 def _is_shared_child(rep: dict[str, Any]) -> bool:
