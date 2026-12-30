@@ -76,6 +76,7 @@ modified.
 """
 from __future__ import annotations
 
+import functools
 import os
 import posixpath
 import re
@@ -91,14 +92,17 @@ from .engine import (
     SafeXLError,
     _DIMENSION_RE,
     _dec,
+    _elements,
     _enc,
+    _numbered_cells,
+    _numbered_rows,
+    restore_spans,
     _refuse_prefixed_worksheet,
     _iter_cells,
     _local,
     _group_changes,
     _REL_NS,
     _col_to_num,
-    _inject_cells,
     _num_to_col,
     _rel_prefix_alt,
     _force_full_calc_on_load,
@@ -1393,13 +1397,78 @@ def resize_table(
     _atomic_write(src, dst, build, "resize_table", check)
 
 
+# What a header cell beside a table holds is read from the source with a real XML parse, and only a cell
+# with no content at all counts as empty: calling anything else empty would overwrite it.
+
+
+def _joined_text(el: ET.Element) -> str:
+    """Text of an <si>/<is>: its own <t> or its runs', without phonetic hints."""
+    runs = (t for part in el for t in ([part] if _local(part.tag) == "t" else part if _local(part.tag) == "r" else []))
+    return "".join(t.text or "" for t in runs if _local(t.tag) == "t")
+
+
+def _parsed(xml: "str | bytes", part: str) -> ET.Element:
+    try:
+        return ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise SafeXLError(f"{part} is not parseable ({exc})") from exc
+
+
+def _row_elements(zf: zipfile.ZipFile, sheet_path: str, row: int) -> dict[int, ET.Element]:
+    """{column number: parsed <c>} of one row of the sheet."""
+    xml = _dec(zf.read(sheet_path))
+    root = re.search(r"<worksheet\b[^>]*>", xml)
+    grid = next(_elements(xml, "sheetData", 0, len(xml)), None)
+    for n, el in _numbered_rows(xml, grid.body, grid.body_end) if root and grid else ():
+        if n == row:
+            parsed = _parsed(restore_spans(root.group(0) + xml[el.start : el.end] + "</worksheet>"), sheet_path)[0]
+            cells = [c for c in parsed if _local(c.tag) == "c"]
+            return {col: c for (col, _), c in zip(_numbered_cells(xml, el), cells)}
+    return {}
+
+
+def _header_cell(
+    ref: str, change: "Change | None", cell: "ET.Element | None", strings: Callable[[], list[str]]
+) -> tuple[str | None, str | None]:
+    """(text, problem) of a would-be header cell: ``change`` is what the caller writes there, ``cell`` what
+    the source holds. (None, None): the cell is empty. With a problem it cannot be a header as it is."""
+    not_text = "and a table header has to be plain text"
+    if change is not None:
+        if "formula" in change:
+            return None, f"cell {ref} gets a formula, {not_text}"
+        text, verb = change["value"], "gets"
+        if not isinstance(text, str):
+            return None, f"cell {ref} gets {str(text).upper()!r}, {not_text}"
+    else:
+        parts = {} if cell is None else {_local(el.tag): el for el in cell}
+        if not parts:
+            return None, None
+        if "f" in parts:
+            return None, f"cell {ref} holds a formula, {not_text}"
+        kind, verb = cell.get("t", "n"), "holds"  # type: ignore[union-attr]
+        text = (parts["v"].text or "") if "v" in parts else ""
+        if kind == "inlineStr" and "is" in parts:
+            text = _joined_text(parts["is"])
+        elif kind == "s":
+            if not text.strip().isdigit() or int(text) >= len(strings()):
+                return None, f"cell {ref} holds a text that cannot be read, {not_text}"
+            text = strings()[int(text)]
+        elif kind != "str" and text:
+            return None, f"cell {ref} holds {text!r}, {not_text}"
+    if not text:
+        return None, f"cell {ref} {verb} an empty text, {not_text}"
+    if len(text) > 255:
+        return None, f"cell {ref} {verb} more than the 255 characters a table header can have"
+    return text, None
+
+
 def _plan_table_extensions(
     src: Path,
     grouped: dict[str, dict[str, dict]],
     sheet_targets: dict[str, str],
 ) -> list[dict]:
-    """The tables ``edit(extend_tables=True)`` will actually change (query-table
-    skips are left out; ``plan_table_extensions`` reports them)."""
+    """The tables ``edit(extend_tables=True)`` will actually change (the ones left
+    alone are left out; ``plan_table_extensions`` reports them and says why)."""
     return [p for p in _plan_all_table_extensions(src, grouped, sheet_targets) if "skipped_reason" not in p]
 
 
@@ -1417,15 +1486,21 @@ def _plan_all_table_extensions(
     out: list[dict] = []
     with zipfile.ZipFile(src, "r") as zs:
         tables = _load_tables(zs)
-        shared = _load_shared_strings(zs)
-        post: dict[str, str] = {}
-        for sname, target in sheet_targets.items():
-            text = _dec(zs.read(target))
-            post[target] = _inject_cells(text, grouped[sname])[0]
+
+        @functools.cache
+        def strings() -> list[str]:
+            if "xl/sharedStrings.xml" not in zs.namelist():
+                return []
+            table = _parsed(zs.read("xl/sharedStrings.xml"), "xl/sharedStrings.xml")
+            return [_joined_text(si) for si in table if _local(si.tag) == "si"]
+
         written: dict[str, list[tuple[int, int]]] = {}
         key_of: dict[str, str] = {}
         for sname, cells in grouped.items():
-            written[sheet_targets[sname]] = [(_col_to_num(_split_ref(r)[0]), _split_ref(r)[1]) for r in cells]
+            # Clearing a cell next to a table does not make the table grow.
+            written[sheet_targets[sname]] = [
+                (_col_to_num(_split_ref(r)[0]), _split_ref(r)[1]) for r, ch in cells.items() if ch.get("value") != ""
+            ]
             key_of[sheet_targets[sname]] = sname
 
         for info in tables:
@@ -1459,13 +1534,32 @@ def _plan_all_table_extensions(
                     }
                 )
                 continue
-            sheet_xml = post[info["sheet_path"]]
-            _check_added_area(info, nb, tables, _merges_of(sheet_xml))
+            headers: dict[int, tuple[str | None, str | None]] = {}
+            if info["header_rows"] and nb[2] > info["bounds"][2]:
+                writes = grouped[key_of[info["sheet_path"]]]
+                row_cells = _row_elements(zs, info["sheet_path"], r1)
+                for col in range(info["bounds"][2] + 1, nb[2] + 1):
+                    ref = f"{_num_to_col(col)}{r1}"
+                    headers[col] = _header_cell(ref, writes.get(ref), row_cells.get(col), strings)
+            problem = next((why for _, why in headers.values() if why), None)
+            if problem:
+                out.append(
+                    {
+                        "table": info["name"],
+                        "sheet": info["sheet"],
+                        "old_ref": _fmt_range(info["bounds"]),
+                        "new_ref": None,
+                        "new_columns": [],
+                        "skipped_reason": f"{problem}, so the table was left unchanged",
+                    }
+                )
+                continue
+            _check_added_area(info, nb, tables, _merges_of(_dec(zs.read(info["sheet_path"]))))
             new_columns: list[dict] = []
             xml = _build_resized_table(
                 info,
                 nb,
-                lambda col, row, sx=sheet_xml: _cell_text(sx, f"{_num_to_col(col)}{row}", shared),
+                lambda col, _row, heads=headers: heads[col][0],
                 lambda column, remaining: [],
                 auto_header=True,
                 new_columns=new_columns,
@@ -1490,8 +1584,9 @@ def plan_table_extensions(src: str | Path, changes: Sequence[Change]) -> list[di
 
     Read-only: nothing is written. Returns one dict per table that would grow:
     ``{"table", "sheet", "old_ref", "new_ref", "new_columns": [{"header_cell",
-    "name", "auto_named"}]}``. A table backed by a query table is never extended:
-    its entry has ``new_ref`` None and a ``skipped_reason``. ``auto_named`` is True when the header cell was
+    "name", "auto_named"}]}``. A table that is left alone (it is backed by a query table, or the cell that
+    would become a header holds or gets something that is not plain text) has ``new_ref`` None and a
+    ``skipped_reason``. ``auto_named`` is True when the header cell was
     empty and the column gets Excel's ``Column{n}`` name (``header_cell`` is None
     for a table with no header row). Raises ``SafeXLError`` for the same
     refusals ``edit`` would hit.

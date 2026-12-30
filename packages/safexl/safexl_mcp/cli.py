@@ -359,6 +359,9 @@ def _print_salvage(r: dict, output: str) -> None:
 
 def _print_table_extensions(plans: list[dict]) -> None:
     for t in plans:
+        if "skipped_reason" in t:
+            print(f"table {t['table']} ({t['old_ref']}) not extended: {t['skipped_reason']}")
+            continue
         cols = t["new_columns"]
         bits = ""
         if cols:

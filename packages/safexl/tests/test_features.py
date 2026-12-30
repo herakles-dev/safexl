@@ -159,3 +159,47 @@ def test_defined_name_and_chart_refs_follow_a_sheet_rename():
 
 def test_equivalent_boolean_spellings_are_not_a_change():
     assert features._norm_ref("TRUE()", {}) == features._norm_ref("TRUE", {})
+
+
+# --- a dropped chart or pivot table is named in the loss list and in the verify receipt ---
+
+def _copy_without(src, out, drop):
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+        for info in zi.infolist():
+            if not drop(info.filename):
+                zo.writestr(info, zi.read(info))
+    return out
+
+
+def _is_chart_part(name):
+    return name.startswith("xl/charts/chart") and name.endswith(".xml")
+
+
+def _is_pivot_table_part(name):
+    return name.startswith("xl/pivotTables/pivotTable") and name.endswith(".xml")
+
+
+def test_a_lost_chart_is_named_by_features_and_by_the_receipt(tmp_path):
+    from safexl_mcp.verify import verify
+    src = fixture_path("WithChart.xlsx")
+    out = _copy_without(src, tmp_path / "nochart.xlsx", _is_chart_part)
+    lost = {x["feature"]: x for x in lost_features(fingerprint(src), fingerprint(out))}
+    assert lost["charts"]["before"] >= 1 and lost["charts"]["after"] == 0
+    assert any("chart with" in d and "missing" in d for d in lost["charts"]["detail"])
+    receipt = verify(src, out)
+    assert receipt["verdict"] != "intact"
+    named = {x["feature"]: x for x in receipt["lost_features"]}
+    assert "charts" in named and any("chart with" in d for d in named["charts"]["detail"])
+
+
+def test_a_lost_pivot_table_is_named_by_features_and_by_the_receipt(tmp_path):
+    from safexl_mcp.verify import verify
+    src = fixture_path("ExcelPivotTableSample.xlsx")
+    out = _copy_without(src, tmp_path / "nopivot.xlsx", _is_pivot_table_part)
+    lost = {x["feature"]: x for x in lost_features(fingerprint(src), fingerprint(out))}
+    assert lost["pivot_tables"]["before"] >= 1 and lost["pivot_tables"]["after"] == 0
+    assert any("pivot table" in d and "missing" in d for d in lost["pivot_tables"]["detail"])
+    receipt = verify(src, out)
+    assert receipt["verdict"] != "intact"
+    named = {x["feature"]: x for x in receipt["lost_features"]}
+    assert "pivot_tables" in named and any("pivot table" in d for d in named["pivot_tables"]["detail"])

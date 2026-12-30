@@ -4,6 +4,26 @@ SafeXL lets an AI agent edit Excel workbooks and leave everything it doesn't tou
 
 It ships as a CLI (`safexl`), an MCP server (`safexl-mcp`) and a Claude Code plugin. A hosted version is on Apify: https://apify.com/herakles-dev/safexl-workbook
 
+## If you used 0.2.0 or 0.2.1, check your files
+
+Both versions had bugs in `safexl edit` that lose data. The edit said it worked, and `safexl verify` said "intact". Please update to 0.2.2. There are three cases:
+
+1. You wrote to a cell that was empty but had formatting (a fill, a border, a number format). The next filled cell after it could be deleted.
+2. You added data next to a table. SafeXL widens the table and names the new column if its heading is empty. It also took a heading for empty when it held a formula with no saved result, and wrote a name like "Column1" over it.
+3. You overwrote the first cell of a filled-down formula. The cells below it could lose their formulas and show up blank.
+
+I found all three on 2026-12-30, testing on workbooks SafeXL had never seen and then checking the fix. In 0.2.2, `safexl edit` compares every cell before and after. If a cell changed that the edit had no reason to touch, it writes no file.
+
+If you still have the original, this finds the first two:
+
+```bash
+safexl diff original.xlsx edited.xlsx
+```
+
+"removed" means a cell was deleted. A heading that is now "Column1", "Column2" and so on may have been a formula.
+
+`diff` does not show the third case. Open the edited file, look at the cells below any formula you replaced, and redo the edit from the original if they are blank.
+
 ## What I measured
 
 The benchmark is 8 hard tasks on real workbooks, 3 runs each, so 24 runs per arm. A deterministic grader scores them. "Intact" means the grader's preserved check passed. "Passed" means the result was correct, preserved and valid.
